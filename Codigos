@@ -1,0 +1,371 @@
+import sqlite3, hashlib, os, shutil
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+from datetime import date, timedelta
+
+DB = "lockertrack.db"
+CARPETA_FOTOS = "evidencias"
+os.makedirs(CARPETA_FOTOS, exist_ok=True)
+
+def hash_pw(p): return hashlib.sha256(p.encode()).hexdigest()
+def conn():
+    c = sqlite3.connect(DB); c.execute("PRAGMA foreign_keys = ON"); return c
+
+JUGADORES = [
+    ("1","Luis","QB"),("2","Danyael","WR"),("3","Abraham","LB"),
+    ("4","Cedric","RB"),("5","Gael","WR"),("6","Mateo","DB"),
+    ("7","Alan","LB"),("8","Jp","QB"),("9","Alexandra","WR"),("10","Aaron","DB"),
+]
+# Jugadores normales: usuario = nombre, pass = nombre en minuscula + 123
+# Ejemplo: Alan / alan123
+LIMPIEZA_DEFAULT = {
+    "Lunes": ["Luis","Danyael"],
+    "Martes": ["Abraham","Cedric"],
+    "Miércoles": ["Gael","Mateo"],
+    "Jueves": ["Alan","Jp"],
+    "Viernes": ["Alexandra","Aaron"],
+}
+MENSUALIDAD_BASE = 500
+MULTA = 50
+
+def init_db():
+    c=conn(); cur=c.cursor()
+    cur.execute("""CREATE TABLE IF NOT EXISTS usuarios(id INTEGER PRIMARY KEY, username TEXT UNIQUE, pass TEXT, rol TEXT, jugador TEXT)""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS jugadores(id INTEGER PRIMARY KEY AUTOINCREMENT, casillero TEXT UNIQUE, nombre TEXT UNIQUE, posicion TEXT, activo INTEGER DEFAULT 1)""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS equipo(id INTEGER PRIMARY KEY AUTOINCREMENT, codigo TEXT UNIQUE, tipo TEXT, talla TEXT, estado TEXT, disponible INTEGER DEFAULT 1)""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS prestamos(id INTEGER PRIMARY KEY AUTOINCREMENT, jugador_id INTEGER, equipo_id INTEGER, fecha_prestamo TEXT, fecha_regreso TEXT, devuelto INTEGER DEFAULT 0, FOREIGN KEY(jugador_id) REFERENCES jugadores(id), FOREIGN KEY(equipo_id) REFERENCES equipo(id))""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS limpieza_config(dia TEXT PRIMARY KEY, jugador1 TEXT, jugador2 TEXT)""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS limpieza(id INTEGER PRIMARY KEY AUTOINCREMENT, fecha TEXT, dia TEXT, jugador TEXT, cumplio INTEGER, UNIQUE(fecha, jugador))""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS sanciones(id INTEGER PRIMARY KEY AUTOINCREMENT, jugador TEXT, motivo TEXT, monto REAL, fecha TEXT, pagado INTEGER DEFAULT 0)""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS evidencias(id INTEGER PRIMARY KEY AUTOINCREMENT, jugador TEXT, dia TEXT, fecha TEXT, foto TEXT, estado TEXT DEFAULT 'Pendiente')""")
+    cur.execute("SELECT COUNT(*) FROM usuarios")
+    if cur.fetchone()[0]==0:
+        cur.execute("INSERT INTO usuarios VALUES (NULL,?,?,?,?)", ("Luis", hash_pw("MulosSalvajes"), "administrador", "Luis"))
+        for _, nom, _ in JUGADORES:
+            if nom == "Luis": continue
+            cur.execute("INSERT INTO usuarios VALUES (NULL,?,?,?,?)", (nom, hash_pw(nom.lower()+"123"), "jugador", nom))
+    cur.execute("SELECT COUNT(*) FROM jugadores")
+    if cur.fetchone()[0]==0:
+        for cas, nom, pos in JUGADORES:
+            cur.execute("INSERT INTO jugadores VALUES (NULL,?,?,?,1)", (cas, nom, pos))
+    cur.execute("SELECT COUNT(*) FROM equipo")
+    if cur.fetchone()[0]==0:
+        for d in [("CAS-001","Casco","M","Bueno"),("CAS-002","Casco","L","Bueno"),("HOM-001","Hombreras","M","Bueno"),("JER-01","Jersey","M","Bueno"),("PAN-001","Pantalon","M","Bueno")]:
+            cur.execute("INSERT INTO equipo VALUES (NULL,?,?,?, 'Bueno',1)", d)
+    cur.execute("SELECT COUNT(*) FROM limpieza_config")
+    if cur.fetchone()[0]==0:
+        for dia, j in LIMPIEZA_DEFAULT.items():
+            cur.execute("INSERT INTO limpieza_config VALUES (?,?,?)", (dia, j[0], j[1]))
+    c.commit(); c.close()
+
+def get_limpieza():
+    c=conn(); cur=c.cursor(); cur.execute("SELECT dia, jugador1, jugador2 FROM limpieza_config")
+    d={r[0]:[r[1],r[2]] for r in cur.fetchall()}; c.close(); return d
+
+class App:
+    def __init__(self, root):
+        self.root=root; root.title("LockerTrack - Mulos Salvajes - Ciudad Madero"); root.geometry("1100x680"); root.configure(bg="#0d2a54")
+        self.user = None
+        self.show_login()
+    def clear(self):
+        for w in self.root.winfo_children(): w.destroy()
+    def show_login(self):
+        self.clear()
+        f=tk.Frame(self.root, bg="white", padx=35, pady=30); f.place(relx=0.5, rely=0.5, anchor="center")
+        tk.Label(f, text="LOCKERTRACK", font=("Arial",24,"bold"), bg="white", fg="#0d2a54").pack()
+        tk.Label(f, text="MULOS SALVAJES - Ciudad Madero", bg="white", font=("Arial",11,"bold")).pack()
+        tk.Label(f, text="Admin: Luis / MulosSalvajes  |  Jugador: Ej. Alan / alan123", bg="white", fg="gray").pack(pady=(0,15))
+        tk.Label(f, text="Usuario", bg="white").pack(anchor="w")
+        self.e_user=tk.Entry(f, width=30); self.e_user.pack(); self.e_user.insert(0,"Luis")
+        tk.Label(f, text="Contraseña", bg="white").pack(anchor="w", pady=(10,0))
+        self.e_pass=tk.Entry(f, width=30, show="*"); self.e_pass.pack(); self.e_pass.insert(0,"MulosSalvajes")
+        tk.Button(f, text="ENTRAR", bg="#0d2a54", fg="white", width=30, command=self.login).pack(pady=15)
+        tk.Label(f, text="Cada jugador entra con su propio usuario", bg="white", fg="gray").pack()
+    def login(self):
+        c=conn(); cur=c.cursor(); cur.execute("SELECT username, pass, rol, jugador FROM usuarios WHERE username=?", (self.e_user.get(),)); row=cur.fetchone(); c.close()
+        if row and row[1]==hash_pw(self.e_pass.get()):
+            self.user = {"username": row[0], "rol": row[2], "jugador": row[3]}
+            self.show_menu()
+        else: messagebox.showerror("Acceso denegado","Usuario o contraseña incorrectos")
+    def show_menu(self):
+        self.clear()
+        es_admin = self.user["rol"]=="administrador"
+        menu=tk.Frame(self.root, bg="#0d2a54"); menu.pack(side="left", fill="y")
+        titulo = "ADMIN\nLUIS" if es_admin else f"JUGADOR\n{self.user['jugador'].upper()}"
+        tk.Label(menu, text=f"LOCKER\nTRACK\n\n{titulo}", bg="#0d2a54", fg="white", font=("Arial",14,"bold")).pack(pady=20)
+        if es_admin:
+            botones = [("Casilleros",self.view_casilleros),("Equipo",self.view_equipo),("Préstamos\n(Solo Admin)",self.view_prestamos),("Limpieza\n(Admin edita)",self.view_limpieza),("Evidencias con Foto\n(Admin aprueba)",self.view_evidencias),("Sanciones / Deudas\n(Solo Admin)",self.view_sanciones)]
+        else:
+            botones = [("Mi Casillero",self.view_casilleros),("Ver Limpieza",self.view_limpieza_jugador),("Mis Sanciones",self.view_mis_sanciones),("Subir Foto Evidencia",self.view_subir_foto_jugador)]
+        for txt, cmd in botones:
+            tk.Button(menu, text=txt, width=18, command=cmd).pack(pady=5)
+        tk.Button(menu, text="Salir", width=18, command=self.show_login).pack(side="bottom", pady=20)
+        self.content=tk.Frame(self.root, bg="white"); self.content.pack(side="right", fill="both", expand=True)
+        self.view_casilleros()
+    def clear_content(self):
+        for w in self.content.winfo_children(): w.destroy()
+    def es_admin(self): return self.user and self.user["rol"]=="administrador"
+
+    # CASILLEROS - Admin ve todos, jugador ve solo el suyo destacado
+    def view_casilleros(self):
+        self.clear_content()
+        tk.Label(self.content, text="CASILLEROS - 10 JUGADORES", font=("Arial",15,"bold"), bg="white").pack(pady=10)
+        if not self.es_admin():
+            tk.Label(self.content, text=f"Hola {self.user['jugador']}, este es tu casillero y el de tus compañeros. Tú no puedes cambiar nada, solo ver.", bg="white", fg="#0d2a54").pack()
+        else:
+            tk.Label(self.content, text="Admin: Tú tienes el control total", bg="white", fg="red").pack()
+        cols=("Casillero","Jugador","Posición","Estado","Equipo que tiene")
+        self.tc=ttk.Treeview(self.content, columns=cols, show="headings", height=15)
+        for col in cols: self.tc.heading(col, text=col)
+        self.tc.pack(pady=10, fill="both", expand=True, padx=10)
+        c=conn(); cur=c.cursor()
+        cur.execute("""SELECT j.casillero, j.nombre, j.posicion, j.activo,
+                       (SELECT GROUP_CONCAT(e.codigo) FROM prestamos p JOIN equipo e ON e.id=p.equipo_id WHERE p.jugador_id=j.id AND p.devuelto=0)
+                       FROM jugadores j ORDER BY CAST(j.casillero AS INTEGER)""")
+        for r in cur.fetchall():
+            marca = "  <-- TU CASILLERO" if (not self.es_admin() and r[1]==self.user['jugador']) else ""
+            self.tc.insert("", "end", values=(f"Casillero {r[0]}", r[1]+marca, r[2], "Activo" if r[3]==1 else "Inactivo", r[4] if r[4] else "Vacío - Sin equipo"))
+        c.close()
+
+    # EQUIPO - SOLO ADMIN
+    def view_equipo(self):
+        self.clear_content()
+        tk.Label(self.content, text="INVENTARIO DE EQUIPO - Solo Admin puede agregar", font=("Arial",15,"bold"), bg="white").pack(pady=10)
+        frm=tk.Frame(self.content, bg="white"); frm.pack()
+        tk.Label(frm, text="Código", bg="white").grid(row=0,column=0); self.e_cod=tk.Entry(frm, width=10); self.e_cod.grid(row=0,column=1)
+        tk.Label(frm, text="Tipo", bg="white").grid(row=0,column=2); self.e_tipo=tk.Entry(frm, width=15); self.e_tipo.grid(row=0,column=3)
+        tk.Label(frm, text="Talla", bg="white").grid(row=0,column=4); self.e_talla=tk.Entry(frm, width=8); self.e_talla.grid(row=0,column=5)
+        tk.Button(frm, text="Agregar (Admin)", bg="#0d2a54", fg="white", command=self.add_equipo).grid(row=0,column=6, padx=5)
+        cols=("Código","Tipo","Talla","Estado","Disponible"); self.te=ttk.Treeview(self.content, columns=cols, show="headings", height=15)
+        for col in cols: self.te.heading(col, text=col)
+        self.te.pack(pady=10, fill="both", expand=True, padx=10); self.load_equipo()
+    def load_equipo(self):
+        for i in self.te.get_children(): self.te.delete(i)
+        c=conn(); cur=c.cursor(); cur.execute("SELECT codigo,tipo,talla,estado,disponible FROM equipo")
+        for r in cur.fetchall(): self.te.insert("", "end", values=r)
+        c.close()
+    def add_equipo(self):
+        if not self.e_cod.get() or not self.e_tipo.get(): messagebox.showwarning("Falta","Pon código y tipo"); return
+        try:
+            c=conn(); cur=c.cursor(); cur.execute("INSERT INTO equipo VALUES (NULL,?,?,?,'Bueno',1)", (self.e_cod.get(), self.e_tipo.get(), self.e_talla.get())); c.commit(); c.close(); self.load_equipo()
+        except: messagebox.showerror("Error","Ese código ya existe")
+
+    # PRESTAMOS - SOLO ADMIN
+    def view_prestamos(self):
+        self.clear_content()
+        tk.Label(self.content, text="PRÉSTAMOS - SOLO EL ADMIN PRESTA Y REGISTRA", font=("Arial",15,"bold"), bg="white").pack(pady=10)
+        frm=tk.Frame(self.content, bg="white"); frm.pack()
+        tk.Label(frm, text="Jugador", bg="white").grid(row=0,column=0)
+        self.p_jug=ttk.Combobox(frm, values=[n for _,n,_ in JUGADORES], width=12); self.p_jug.grid(row=0,column=1)
+        tk.Label(frm, text="Código Equipo", bg="white").grid(row=0,column=2); self.p_eq=tk.Entry(frm, width=12); self.p_eq.grid(row=0,column=3)
+        tk.Button(frm, text="Prestar (Admin)", bg="green", fg="white", command=self.prestar).grid(row=0,column=4, padx=5)
+        tk.Button(frm, text="Devolver (Admin)", bg="#0d2a54", fg="white", command=self.devolver).grid(row=0,column=5, padx=5)
+        cols=("ID","Jugador","Equipo","Préstamo","Regreso","Devuelto"); self.tp=ttk.Treeview(self.content, columns=cols, show="headings", height=15)
+        for col in cols: self.tp.heading(col, text=col)
+        self.tp.pack(pady=10, fill="both", expand=True, padx=10); self.load_prestamos()
+    def load_prestamos(self):
+        for i in self.tp.get_children(): self.tp.delete(i)
+        c=conn(); cur=c.cursor()
+        cur.execute("""SELECT p.id, j.nombre, e.codigo, p.fecha_prestamo, p.fecha_regreso, p.devuelto FROM prestamos p JOIN jugadores j ON j.id=p.jugador_id JOIN equipo e ON e.id=p.equipo_id ORDER BY p.id DESC""")
+        for r in cur.fetchall(): self.tp.insert("", "end", values=(r[0],r[1],r[2],r[3],r[4],"Sí" if r[5]==1 else "No"))
+        c.close()
+    def prestar(self):
+        c=conn(); cur=c.cursor()
+        cur.execute("SELECT id FROM jugadores WHERE nombre=?", (self.p_jug.get(),)); jug=cur.fetchone()
+        cur.execute("SELECT id FROM equipo WHERE codigo=? AND disponible=1", (self.p_eq.get(),)); eq=cur.fetchone()
+        if not jug: messagebox.showerror("Error","Elige un jugador"); c.close(); return
+        if not eq: messagebox.showerror("Error","Equipo no existe o ya está prestado"); c.close(); return
+        hoy=str(date.today()); regreso=str(date.today()+timedelta(days=7))
+        cur.execute("INSERT INTO prestamos VALUES (NULL,?,?,?, ?,0)", (jug[0], eq[0], hoy, regreso)); cur.execute("UPDATE equipo SET disponible=0 WHERE id=?", (eq[0],)); c.commit(); c.close(); self.load_prestamos(); messagebox.showinfo("Admin", f"Admin Luis prestó a {self.p_jug.get()} hasta {regreso}")
+    def devolver(self):
+        sel=self.tp.selection()
+        if not sel: return
+        pid=self.tp.item(sel[0])['values'][0]
+        c=conn(); cur=c.cursor(); cur.execute("SELECT equipo_id FROM prestamos WHERE id=?", (pid,)); eq=cur.fetchone()
+        cur.execute("UPDATE prestamos SET devuelto=1 WHERE id=?", (pid,)); cur.execute("UPDATE equipo SET disponible=1 WHERE id=?", (eq[0],)); c.commit(); c.close(); self.load_prestamos(); messagebox.showinfo("Admin","Admin registró devolución")
+
+    # LIMPIEZA ADMIN
+    def view_limpieza(self):
+        self.clear_content()
+        tk.Label(self.content, text="LIMPIEZA - ADMIN DECIDE A QUIÉN LE TOCA", font=("Arial",15,"bold"), bg="white").pack(pady=10)
+        limpieza = get_limpieza()
+        rol = tk.Frame(self.content, bg="#f0f0f0", padx=10, pady=10); rol.pack(fill="x", padx=10)
+        for dia in ["Lunes","Martes","Miércoles","Jueves","Viernes"]:
+            j=limpieza.get(dia, ["?","?"])
+            tk.Label(rol, text=f"{dia}: {j[0]} y {j[1]}", bg="#f0f0f0", font=("Arial",11,"bold")).pack(anchor="w")
+        frm2=tk.Frame(self.content, bg="#e8f0ff", padx=10, pady=10); frm2.pack(fill="x", padx=10, pady=10)
+        tk.Label(frm2, text="CAMBIAR ROL (Solo Admin):", bg="#e8f0ff", font=("Arial",10,"bold")).grid(row=0,column=0, columnspan=5)
+        tk.Label(frm2, text="Día:", bg="#e8f0ff").grid(row=1,column=0)
+        self.edit_dia=ttk.Combobox(frm2, values=["Lunes","Martes","Miércoles","Jueves","Viernes"], width=12); self.edit_dia.grid(row=1,column=1); self.edit_dia.set("Lunes")
+        tk.Label(frm2, text="Jugador 1:", bg="#e8f0ff").grid(row=1,column=2)
+        self.edit_j1=ttk.Combobox(frm2, values=[n for _,n,_ in JUGADORES], width=12); self.edit_j1.grid(row=1,column=3)
+        tk.Label(frm2, text="Jugador 2:", bg="#e8f0ff").grid(row=1,column=4)
+        self.edit_j2=ttk.Combobox(frm2, values=[n for _,n,_ in JUGADORES], width=12); self.edit_j2.grid(row=1,column=5)
+        tk.Button(frm2, text="Guardar cambio", bg="#0d2a54", fg="white", command=self.guardar_rol).grid(row=1,column=6, padx=5)
+        frm=tk.Frame(self.content, bg="white"); frm.pack(pady=5)
+        tk.Label(frm, text="Día:", bg="white").grid(row=0,column=0)
+        self.l_dia=ttk.Combobox(frm, values=["Lunes","Martes","Miércoles","Jueves","Viernes"], width=12); self.l_dia.grid(row=0,column=1); self.l_dia.set("Lunes")
+        tk.Label(frm, text="Jugador:", bg="white").grid(row=0,column=2)
+        self.l_jug=ttk.Combobox(frm, values=[n for _,n,_ in JUGADORES], width=12); self.l_jug.grid(row=0,column=3)
+        tk.Button(frm, text="✅ ADMIN: SÍ CUMPLIÓ", bg="green", fg="white", command=lambda: self.registrar_limpieza(1)).grid(row=0,column=4, padx=5)
+        tk.Button(frm, text="❌ ADMIN: NO CUMPLIÓ (+$50)", bg="red", fg="white", command=lambda: self.registrar_limpieza(0)).grid(row=0,column=5, padx=5)
+        cols=("Fecha","Día","Jugador","¿Cumplió?"); self.tl=ttk.Treeview(self.content, columns=cols, show="headings", height=10)
+        for col in cols: self.tl.heading(col, text=col)
+        self.tl.pack(pady=10, fill="both", expand=True, padx=10); self.load_limpieza()
+    def guardar_rol(self):
+        if not self.edit_j1.get() or not self.edit_j2.get(): messagebox.showwarning("Falta","Elige los 2 jugadores"); return
+        c=conn(); cur=c.cursor(); cur.execute("UPDATE limpieza_config SET jugador1=?, jugador2=? WHERE dia=?", (self.edit_j1.get(), self.edit_j2.get(), self.edit_dia.get())); c.commit(); c.close()
+        messagebox.showinfo("Admin", f"Ahora el {self.edit_dia.get()} limpian {self.edit_j1.get()} y {self.edit_j2.get()}")
+        self.view_limpieza()
+    def load_limpieza(self):
+        for i in self.tl.get_children(): self.tl.delete(i)
+        c=conn(); cur=c.cursor(); cur.execute("SELECT fecha,dia,jugador,cumplio FROM limpieza ORDER BY id DESC")
+        for r in cur.fetchall(): self.tl.insert("", "end", values=(r[0],r[1],r[2],"✅ Sí" if r[3]==1 else "❌ No"))
+        c.close()
+    def registrar_limpieza(self, cumplio):
+        if not self.l_jug.get(): messagebox.showwarning("Falta","Elige jugador"); return
+        hoy=str(date.today()); dia=self.l_dia.get()
+        c=conn(); cur=c.cursor()
+        try:
+            cur.execute("INSERT INTO limpieza VALUES (NULL,?,?,?,?)", (hoy, dia, self.l_jug.get(), cumplio))
+            if cumplio==0:
+                cur.execute("INSERT INTO sanciones VALUES (NULL,?,?,?, ?,0)", (self.l_jug.get(), f"No cumplió el {dia} - Decisión Admin", MULTA, hoy))
+                messagebox.showwarning("Admin", f"Admin marcó que {self.l_jug.get()} NO cumplió. +$50.")
+            else: messagebox.showinfo("Admin", f"Admin marcó que {self.l_jug.get()} SÍ cumplió.")
+            c.commit()
+        except: messagebox.showerror("Error","Ya registraste a este jugador hoy")
+        c.close(); self.load_limpieza()
+
+    # LIMPIEZA PARA JUGADOR - SOLO VER
+    def view_limpieza_jugador(self):
+        self.clear_content()
+        tk.Label(self.content, text=f"Hola {self.user['jugador']} - A QUIÉN LE TOCA LA LIMPIEZA", font=("Arial",15,"bold"), bg="white").pack(pady=10)
+        tk.Label(self.content, text="Tú solo puedes ver, solo el Admin Luis puede cambiar esto", bg="white", fg="gray").pack()
+        limpieza = get_limpieza()
+        rol = tk.Frame(self.content, bg="#f0f0f0", padx=15, pady=15); rol.pack(fill="x", padx=20, pady=10)
+        for dia in ["Lunes","Martes","Miércoles","Jueves","Viernes"]:
+            j=limpieza.get(dia, ["?","?"])
+            es_mio = self.user['jugador'] in j
+            txt = f"{dia}: {j[0]} y {j[1]}  <-- TE TOCA A TI" if es_mio else f"{dia}: {j[0]} y {j[1]}"
+            tk.Label(rol, text=txt, bg="#f0f0f0", font=("Arial",12,"bold"), fg="red" if es_mio else "black").pack(anchor="w", pady=2)
+        # historial
+        cols=("Fecha","Día","Jugador","¿Cumplió?"); self.tl2=ttk.Treeview(self.content, columns=cols, show="headings", height=10)
+        for col in cols: self.tl2.heading(col, text=col)
+        self.tl2.pack(pady=10, fill="both", expand=True, padx=10)
+        c=conn(); cur=c.cursor(); cur.execute("SELECT fecha,dia,jugador,cumplio FROM limpieza ORDER BY id DESC")
+        for r in cur.fetchall(): self.tl2.insert("", "end", values=(r[0],r[1],r[2],"✅ Sí" if r[3]==1 else "❌ No"))
+        c.close()
+
+    # EVIDENCIAS - ADMIN APRUEBA
+    def view_evidencias(self):
+        self.clear_content()
+        tk.Label(self.content, text="EVIDENCIAS CON FOTO - ADMIN APRUEBA", font=("Arial",15,"bold"), bg="white").pack(pady=10)
+        tk.Label(self.content, text="El jugador sube foto de que sí tiene ordenado / sí limpió. Solo tú decides si es verdad.", bg="white", fg="red").pack()
+        frm=tk.Frame(self.content, bg="white"); frm.pack(pady=5)
+        tk.Button(frm, text="✅ Admin: APROBAR", bg="green", fg="white", command=lambda: self.decidir_evidencia("Aprobado")).grid(row=0,column=0, padx=5)
+        tk.Button(frm, text="❌ Admin: RECHAZAR (+$50)", bg="red", fg="white", command=lambda: self.decidir_evidencia("Rechazado")).grid(row=0,column=1, padx=5)
+        cols=("ID","Jugador","Día","Fecha","Foto","Estado"); self.tev=ttk.Treeview(self.content, columns=cols, show="headings", height=14)
+        for col in cols: self.tev.heading(col, text=col)
+        self.tev.pack(pady=10, fill="both", expand=True, padx=10); self.load_evidencias()
+        tk.Label(self.content, text="La foto queda guardada en la carpeta 'evidencias' de tu PC. La ruta está en la columna Foto.", bg="white", fg="gray").pack()
+    def load_evidencias(self):
+        for i in self.tev.get_children(): self.tev.delete(i)
+        c=conn(); cur=c.cursor(); cur.execute("SELECT id,jugador,dia,fecha,foto,estado FROM evidencias ORDER BY id DESC")
+        for r in cur.fetchall(): self.tev.insert("", "end", values=r)
+        c.close()
+    def decidir_evidencia(self, decision):
+        sel=self.tev.selection()
+        if not sel: messagebox.showwarning("Falta","Selecciona una evidencia"); return
+        vals=self.tev.item(sel[0])['values']; eid=vals[0]; jugador=vals[1]; dia=vals[2]
+        c=conn(); cur=c.cursor(); cur.execute("UPDATE evidencias SET estado=? WHERE id=?", (decision, eid))
+        if decision=="Rechazado":
+            cur.execute("INSERT INTO sanciones VALUES (NULL,?,?,?, ?,0)", (jugador, f"Evidencia rechazada por Admin - {dia}", MULTA, str(date.today())))
+            cur.execute("INSERT OR IGNORE INTO limpieza VALUES (NULL,?,?,?,0)", (str(date.today()), dia, jugador))
+            messagebox.showwarning("Admin", f"Admin rechazó evidencia de {jugador}. +$50.")
+        else:
+            cur.execute("INSERT OR IGNORE INTO limpieza VALUES (NULL,?,?,?,1)", (str(date.today()), dia, jugador))
+            messagebox.showinfo("Admin", f"Admin aprobó evidencia de {jugador}. Sin sanción.")
+        c.commit(); c.close(); self.load_evidencias()
+
+    # SUBIR FOTO - JUGADOR
+    def view_subir_foto_jugador(self):
+        self.clear_content()
+        tk.Label(self.content, text=f"Hola {self.user['jugador']} - SUBE TU FOTO DE EVIDENCIA", font=("Arial",15,"bold"), bg="white").pack(pady=10)
+        tk.Label(self.content, text="Sube foto de que sí tienes ordenado tu casillero o sí limpiaste. El Admin Luis la va a revisar.", bg="white").pack(pady=5)
+        frm=tk.Frame(self.content, bg="white"); frm.pack(pady=10)
+        tk.Label(frm, text="Qué hiciste:", bg="white").grid(row=0,column=0)
+        self.ev_dia_j=ttk.Combobox(frm, values=["Lunes","Martes","Miércoles","Jueves","Viernes","Tengo ordenado mi casillero","Otro deber"], width=25); self.ev_dia_j.grid(row=0,column=1); self.ev_dia_j.set("Tengo ordenado mi casillero")
+        tk.Button(frm, text="📷 Subir Foto", bg="#0d2a54", fg="white", command=self.subir_foto_jugador).grid(row=0,column=2, padx=10)
+        tk.Label(self.content, text="MIS FOTOS SUBIDAS:", bg="white", font=("Arial",11,"bold")).pack()
+        cols=("Día","Fecha","Foto","Estado"); self.tev_j=ttk.Treeview(self.content, columns=cols, show="headings", height=12)
+        for col in cols: self.tev_j.heading(col, text=col)
+        self.tev_j.pack(pady=10, fill="both", expand=True, padx=10)
+        c=conn(); cur=c.cursor(); cur.execute("SELECT dia,fecha,foto,estado FROM evidencias WHERE jugador=? ORDER BY id DESC", (self.user['jugador'],))
+        for r in cur.fetchall(): self.tev_j.insert("", "end", values=r)
+        c.close()
+    def subir_foto_jugador(self):
+        ruta=filedialog.askopenfilename(title="Elige tu foto de evidencia", filetypes=[("Imágenes","*.jpg *.jpeg *.png")])
+        if not ruta: return
+        nombre=f"{date.today()}_{self.user['jugador']}_{os.path.basename(ruta)}"
+        destino=os.path.join(CARPETA_FOTOS, nombre)
+        shutil.copy(ruta, destino)
+        c=conn(); cur=c.cursor(); cur.execute("INSERT INTO evidencias VALUES (NULL,?,?,?,?, 'Pendiente')", (self.user['jugador'], self.ev_dia_j.get(), str(date.today()), destino)); c.commit(); c.close()
+        messagebox.showinfo("Listo", "Foto subida. Ahora el Admin Luis la tiene que aprobar.")
+        self.view_subir_foto_jugador()
+
+    # SANCIONES ADMIN
+    def view_sanciones(self):
+        self.clear_content()
+        tk.Label(self.content, text="SANCIONES Y DEUDAS - SOLO ADMIN DECIDE QUIÉN DEBE", font=("Arial",15,"bold"), bg="white").pack(pady=10)
+        tk.Label(self.content, text=f"Mensualidad base: ${MENSUALIDAD_BASE} - Cada falta = +${MULTA}", bg="white").pack()
+        frm=tk.Frame(self.content, bg="white"); frm.pack(pady=5)
+        tk.Label(frm, text="Jugador:", bg="white").grid(row=0,column=0)
+        self.s_jug=ttk.Combobox(frm, values=[n for _,n,_ in JUGADORES], width=12); self.s_jug.grid(row=0,column=1)
+        tk.Label(frm, text="Motivo:", bg="white").grid(row=0,column=2)
+        self.s_mot=tk.Entry(frm, width=25); self.s_mot.grid(row=0,column=3); self.s_mot.insert(0,"No hizo lo que le tocaba")
+        tk.Button(frm, text="Admin: Poner sanción $50", bg="red", fg="white", command=self.add_sancion).grid(row=0,column=4, padx=5)
+        cols=("Jugador","Motivo","Monto","Fecha","Pagado"); self.ts=ttk.Treeview(self.content, columns=cols, show="headings", height=12)
+        for col in cols: self.ts.heading(col, text=col)
+        self.ts.pack(pady=10, fill="both", expand=True, padx=10)
+        self.lbl_resumen=tk.Label(self.content, text="", bg="white", font=("Arial",11), justify="left"); self.lbl_resumen.pack()
+        self.load_sanciones()
+        tk.Button(self.content, text="Admin: Marcar como PAGADO", bg="#0d2a54", fg="white", command=self.pagar_sancion).pack(pady=5)
+    def load_sanciones(self):
+        for i in self.ts.get_children(): self.ts.delete(i)
+        c=conn(); cur=c.cursor(); cur.execute("SELECT jugador,motivo,monto,fecha,pagado FROM sanciones ORDER BY id DESC")
+        for r in cur.fetchall(): self.ts.insert("", "end", values=(r[0],r[1],f"${r[2]}",r[3],"Sí" if r[4]==1 else "No - DEBE"))
+        texto="TOTAL A PAGAR POR JUGADOR (Base $500 + Multas sin pagar):\n"
+        for _, nom, _ in JUGADORES:
+            cur.execute("SELECT SUM(monto) FROM sanciones WHERE jugador=? AND pagado=0", (nom,)); s=cur.fetchone()[0] or 0
+            texto+=f"{nom}: ${MENSUALIDAD_BASE + s}  (Multas: ${s}) - {'DEBE' if s>0 else 'Al corriente'}\n"
+        c.close(); self.lbl_resumen.config(text=texto)
+    def add_sancion(self):
+        if not self.s_jug.get(): return
+        c=conn(); cur=c.cursor(); cur.execute("INSERT INTO sanciones VALUES (NULL,?,?,?, ?,0)", (self.s_jug.get(), self.s_mot.get() + " - Admin Luis", MULTA, str(date.today()))); c.commit(); c.close(); self.load_sanciones(); messagebox.showinfo("Admin", f"Admin puso sanción de $50 a {self.s_jug.get()}")
+    def pagar_sancion(self):
+        sel=self.ts.selection()
+        if not sel: return
+        vals=self.ts.item(sel[0])['values']
+        c=conn(); cur=c.cursor()
+        cur.execute("UPDATE sanciones SET pagado=1 WHERE jugador=? AND pagado=0 LIMIT 1", (vals[0],)); c.commit(); c.close(); self.load_sanciones()
+
+    # MIS SANCIONES - JUGADOR SOLO VE LAS SUYAS
+    def view_mis_sanciones(self):
+        self.clear_content()
+        tk.Label(self.content, text=f"Hola {self.user['jugador']} - MIS SANCIONES", font=("Arial",15,"bold"), bg="white").pack(pady=10)
+        tk.Label(self.content, text="Tú solo puedes ver si debes o no. Solo el Admin puede poner o quitar sanciones.", bg="white", fg="gray").pack()
+        cols=("Motivo","Monto","Fecha","Pagado"); self.ts_j=ttk.Treeview(self.content, columns=cols, show="headings", height=12)
+        for col in cols: self.ts_j.heading(col, text=col)
+        self.ts_j.pack(pady=10, fill="both", expand=True, padx=10)
+        c=conn(); cur=c.cursor(); cur.execute("SELECT motivo,monto,fecha,pagado FROM sanciones WHERE jugador=? ORDER BY id DESC", (self.user['jugador'],))
+        total=0
+        for r in cur.fetchall():
+            self.ts_j.insert("", "end", values=(r[0], f"${r[1]}", r[2], "Sí" if r[3]==1 else "No - DEBES"))
+            if r[3]==0: total+=r[1]
+        c.close()
+        tk.Label(self.content, text=f"TOTAL QUE DEBES: ${MENSUALIDAD_BASE + total}  (Base $500 + Multas ${total})", bg="white", font=("Arial",13,"bold"), fg="red" if total>0 else "green").pack(pady=10)
+        if total==0: tk.Label(self.content, text="¡Estás al corriente! No debes nada.", bg="white", fg="green", font=("Arial",12,"bold")).pack()
+
+if __name__=="__main__":
+    init_db()
+    root=tk.Tk(); App(root); root.mainloop()
